@@ -18,7 +18,41 @@ export const GAME_CONSTANTS = {
   KILL_SCORE: 100,
   HEADSHOT_BONUS_SCORE: 50,
   HIT_SCORE: 15,
+  MAX_GPS_ENGAGEMENT_METERS: 120,
+  BASE_AIM_CONE_DEG: 28,
+  MAX_GPS_ACCURACY_FOR_LOCK_METERS: 30,
 };
+
+function toRad(deg) {
+  return (deg * Math.PI) / 180;
+}
+
+function toDeg(rad) {
+  return (rad * 180) / Math.PI;
+}
+
+export function haversineMeters(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export function bearingDegrees(lat1, lon1, lat2, lon2) {
+  const phi1 = toRad(lat1);
+  const phi2 = toRad(lat2);
+  const dLon = toRad(lon2 - lon1);
+  const y = Math.sin(dLon) * Math.cos(phi2);
+  const x = Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLon);
+  return (toDeg(Math.atan2(y, x)) + 360) % 360;
+}
+
+export function shortestAngleDiffDeg(a, b) {
+  return ((b - a + 540) % 360) - 180;
+}
 
 const VALID_SHIRT_COLORS = new Set(['red', 'blue', 'green', 'yellow', 'black', 'white']);
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -158,6 +192,9 @@ export class GameRoomManager {
         break;
       case 'use_powerup':
         this._usePowerup(client, msg);
+        break;
+      case 'pose_update':
+        this._updatePose(client, msg);
         break;
       case 'leave_room':
         this._handleDisconnect(client.id);
@@ -492,11 +529,63 @@ export class GameRoomManager {
     this._broadcastRoomState(room);
   }
 
+  _updatePose(client, msg) {
+    const room = this._getRoomForClient(client.id);
+    if (!room) return;
+    const player = room.players.get(client.id);
+    if (!player) return;
+
+    const hasGps = Boolean(msg.hasGps);
+    const lat = Number(msg.lat);
+    const lon = Number(msg.lon);
+    const accuracy = Number(msg.accuracy);
+    const headingDeg = Number(msg.headingDeg);
+
+    if (hasGps && Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+      player.hasGps = true;
+      player.lat = lat;
+      player.lon = lon;
+      player.accuracy = Number.isFinite(accuracy) && accuracy >= 0 ? Math.min(accuracy, 500) : 15;
+    } else if (!hasGps) {
+      player.hasGps = false;
+    }
+
+    if (Number.isFinite(headingDeg)) {
+      player.headingDeg = ((headingDeg % 360) + 360) % 360;
+    }
+    player.poseUpdatedAtMs = Date.now();
+
+    // Throttle broadcast of live positions per room (~3 Hz max)
+    const now = Date.now();
+    if (!room.lastPoseBroadcastMs || now - room.lastPoseBroadcastMs >= 320) {
+      room.lastPoseBroadcastMs = now;
+      this._broadcastPositions(room);
+    }
+  }
+
+  _broadcastPositions(room) {
+    this._broadcast(room, {
+      type: 'positions_update',
+      players: Array.from(room.players.values()).map((p) => ({
+        id: p.id,
+        name: p.name,
+        team: p.team,
+        alive: p.alive,
+        hasGps: p.hasGps,
+        lat: p.lat,
+        lon: p.lon,
+        accuracy: p.accuracy,
+        headingDeg: p.headingDeg,
+      })),
+    });
+  }
+
   /**
    * Strictly resolves which opponent was hit by the AR camera crosshair:
-   * 1. Explicit targetPlayerId (must be an alive opponent; never hits self or teammates)
-   * 2. Exact shirtColor match against an alive opponent (never auto-locks onto a random opponent
-   *    when the camera sees an empty wall, unmatched color, or a teammate!)
+   * 1. Spatial phone position + compass aim cone (identifies who is in front of the shooter
+   *    even when players wear identical shirts, and blocks friendly fire if an ally is in front!)
+   * 2. Explicit targetPlayerId (must be an alive opponent; never hits self or teammates)
+   * 3. Exact shirtColor match against an alive opponent (fallback when GPS is unavailable indoors)
    */
   _resolveTarget(room, shooter, msg) {
     const aliveOpponents = [];
@@ -513,24 +602,88 @@ export class GameRoomManager {
 
     if (aliveOpponents.length === 0) return null;
 
+    // 1. Explicit targetPlayerId (verified against alive opponents, never allies)
     if (msg.targetPlayerId) {
       const exact = aliveOpponents.find((p) => p.id === msg.targetPlayerId);
-      return exact || null;
+      if (!exact) return null;
+
+      // If both phones have fresh, accurate GPS and are well separated, sanity-check aim direction
+      if (this._hasReliableGps(shooter) && this._hasReliableGps(exact)) {
+        const dist = haversineMeters(shooter.lat, shooter.lon, exact.lat, exact.lon);
+        const combinedAcc = (shooter.accuracy || 5) + (exact.accuracy || 5);
+        if (dist > this.constants.MAX_GPS_ENGAGEMENT_METERS) return null;
+        if (dist > combinedAcc * 1.5) {
+          const bearing = bearingDegrees(shooter.lat, shooter.lon, exact.lat, exact.lon);
+          const angleDiff = Math.abs(shortestAngleDiffDeg(shooter.headingDeg, bearing));
+          const maxAngle = Math.min(55, this.constants.BASE_AIM_CONE_DEG + toDeg(Math.atan2(combinedAcc, dist)));
+          if (angleDiff > maxAngle) return null;
+        }
+      }
+      return exact;
     }
 
+    // 2. Spatial GPS + Compass resolution (works when no explicit ID was sent)
+    if (this._hasReliableGps(shooter)) {
+      const spatialMatch = this._findBestSpatialTargetInCone(shooter, aliveOpponents, aliveAllies);
+      if (spatialMatch) {
+        return spatialMatch.isAlly ? null : spatialMatch.player;
+      }
+    }
+
+    // 3. Fallback: exact shirt color match when GPS is unavailable (e.g. indoors / Editor)
     if (msg.targetShirtColor) {
       const color = String(msg.targetShirtColor).toLowerCase().trim();
       const matchingOpponents = aliveOpponents.filter((p) => p.shirtColor === color);
       if (matchingOpponents.length >= 1) {
         return matchingOpponents[0];
       }
-      // Detected shirt belongs to an ally or nobody in the room -> strict miss (no auto-lock)
       if (aliveAllies.some((p) => p.shirtColor === color)) {
         return null;
       }
     }
 
     return null;
+  }
+
+  _hasReliableGps(player) {
+    if (!player || !player.hasGps) return false;
+    if (typeof player.lat !== 'number' || typeof player.lon !== 'number') return false;
+    if (player.lat === 0 && player.lon === 0) return false;
+    return (player.accuracy ?? 999) <= this.constants.MAX_GPS_ACCURACY_FOR_LOCK_METERS;
+  }
+
+  _findBestSpatialTargetInCone(shooter, aliveOpponents, aliveAllies) {
+    let best = null;
+    const candidates = [
+      ...aliveOpponents.map((p) => ({ player: p, isAlly: false })),
+      ...aliveAllies.map((p) => ({ player: p, isAlly: true })),
+    ];
+
+    for (const item of candidates) {
+      const target = item.player;
+      if (!this._hasReliableGps(target)) continue;
+
+      const dist = haversineMeters(shooter.lat, shooter.lon, target.lat, target.lon);
+      if (dist > this.constants.MAX_GPS_ENGAGEMENT_METERS) continue;
+
+      const combinedAcc = (shooter.accuracy || 5) + (target.accuracy || 5);
+      const bearing = bearingDegrees(shooter.lat, shooter.lon, target.lat, target.lon);
+      const angleDiff = Math.abs(shortestAngleDiffDeg(shooter.headingDeg, bearing));
+      const coneDeg =
+        dist < 2.5
+          ? 65
+          : Math.min(50, this.constants.BASE_AIM_CONE_DEG + toDeg(Math.atan2(combinedAcc, dist)));
+
+      if (angleDiff > coneDeg) continue;
+
+      // Score favors smallest angular error first, then closer player (an ally standing right in front blocks!)
+      const score = angleDiff * 2.0 + dist * 0.35;
+      if (!best || score < best.score) {
+        best = { ...item, dist, angleDiff, score };
+      }
+    }
+
+    return best;
   }
 
   _usePowerup(client, msg) {
@@ -674,6 +827,12 @@ export class GameRoomManager {
       flashedUntilMs: 0,
       lastFlashbangAtMs: 0,
       lastCooldownBoostAtMs: 0,
+      hasGps: false,
+      lat: 0,
+      lon: 0,
+      accuracy: 999,
+      headingDeg: 0,
+      poseUpdatedAtMs: 0,
     };
   }
 
@@ -692,6 +851,11 @@ export class GameRoomManager {
       alive: p.alive,
       respawnSec: p.respawnSec,
       flashedUntilMs: p.flashedUntilMs,
+      hasGps: p.hasGps,
+      lat: p.lat,
+      lon: p.lon,
+      accuracy: p.accuracy,
+      headingDeg: p.headingDeg,
     };
   }
 

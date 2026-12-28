@@ -52,6 +52,33 @@ test('Target resolution strictly rejects unmatched colors and blocks friendly fi
   assert.equal(manager._resolveTarget(room, shooter, { targetPlayerId: 'p3' })?.id, 'p3');
 });
 
+test('GPS + Compass spatial resolution identifies opponent vs ally by phone position', () => {
+  const manager = new GameRoomManager();
+  // Shooter at (0, 0) looking North (0 deg):
+  // - Ally is ~15m East (90 deg)
+  // - Enemy is ~15m North (0 deg)
+  const room = {
+    mode: 'teams',
+    players: new Map([
+      ['shooter', { id: 'shooter', team: 'alpha', shirtColor: 'black', alive: true, hasGps: true, lat: -23.5500, lon: -46.6330, accuracy: 3, headingDeg: 0 }],
+      ['ally', { id: 'ally', team: 'alpha', shirtColor: 'black', alive: true, hasGps: true, lat: -23.5500, lon: -46.63285, accuracy: 3, headingDeg: 180 }],
+      ['enemy', { id: 'enemy', team: 'bravo', shirtColor: 'black', alive: true, hasGps: true, lat: -23.54986, lon: -46.6330, accuracy: 3, headingDeg: 180 }],
+    ]),
+  };
+  const shooter = room.players.get('shooter');
+
+  // Looking North (0 deg) -> hits enemy even though everyone wears the same black shirt!
+  assert.equal(manager._resolveTarget(room, shooter, {})?.id, 'enemy');
+
+  // Turning East (90 deg) toward Ally -> blocked (returns null, never hits enemy!)
+  shooter.headingDeg = 90;
+  assert.equal(manager._resolveTarget(room, shooter, {}), null);
+
+  // Turning South (180 deg) toward empty space -> miss (returns null!)
+  shooter.headingDeg = 180;
+  assert.equal(manager._resolveTarget(room, shooter, {}), null);
+});
+
 test('Google OAuth handler completes init -> start -> callback -> one-time poll securely', async () => {
   const mockFetch = async (url) => {
     if (String(url).includes('oauth2.googleapis.com/token')) {
