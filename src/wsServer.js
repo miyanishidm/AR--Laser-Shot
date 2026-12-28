@@ -260,6 +260,7 @@ export class WsServer extends EventEmitter {
     this.ipConnectionCounts = new Map();
     this.nextId = 1;
     this.statusProvider = options.statusProvider || (() => ({ ok: true }));
+    this.httpRequestHandler = options.httpRequestHandler || null;
     this.authVerifier = options.authVerifier || null;
     this.maxConnections = options.maxConnections ?? 200;
     this.maxConnectionsPerIp = options.maxConnectionsPerIp ?? 10;
@@ -268,7 +269,20 @@ export class WsServer extends EventEmitter {
     this.authTimeoutMs = options.authTimeoutMs ?? 10_000;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 70_000;
 
-    this.httpServer = http.createServer((req, res) => {
+    this.httpServer = http.createServer(async (req, res) => {
+      if (this.httpRequestHandler) {
+        try {
+          const handled = await this.httpRequestHandler(req, res);
+          if (handled) return;
+        } catch {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Internal server error' }));
+          }
+          return;
+        }
+      }
+
       if (req.url === '/health' || req.url === '/') {
         const body = JSON.stringify({
           service: 'ar-laser-tag-server',

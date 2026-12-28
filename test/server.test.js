@@ -4,6 +4,117 @@ import crypto from 'node:crypto';
 import { WsServer } from '../src/wsServer.js';
 import { GameRoomManager } from '../src/gameRoomManager.js';
 import { createFirebaseTokenVerifier } from '../src/firebaseAuth.js';
+import { createGoogleOAuthHandler } from '../src/googleOAuth.js';
+
+function createMockRes() {
+  const res = {
+    statusCode: 0,
+    headers: {},
+    body: '',
+    headersSent: false,
+    writeHead(status, headers = {}) {
+      this.statusCode = status;
+      this.headers = headers;
+      this.headersSent = true;
+    },
+    end(chunk = '') {
+      this.body += String(chunk);
+    },
+  };
+  return res;
+}
+
+test('Google OAuth handler completes init -> start -> callback -> one-time poll securely', async () => {
+  const mockFetch = async (url) => {
+    if (String(url).includes('oauth2.googleapis.com/token')) {
+      return { ok: true, json: async () => ({ id_token: 'mock-google-id-token' }) };
+    }
+    if (String(url).includes('accounts:signInWithIdp')) {
+      return {
+        ok: true,
+        json: async () => ({
+          idToken: 'mock-firebase-id-token',
+          refreshToken: 'mock-firebase-refresh',
+          expiresIn: '3600',
+          localId: 'uid_google_1',
+          email: 'jogador@gmail.com',
+          displayName: 'Jogador Gmail',
+        }),
+      };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const handler = createGoogleOAuthHandler({
+    googleClientId: 'test-client-id',
+    googleClientSecret: 'test-client-secret',
+    firebaseWebApiKey: 'test-firebase-api-key',
+    publicBaseUrl: 'https://ar-laser-shot.onrender.com',
+    fetchImpl: mockFetch,
+  });
+
+  // 1. Init
+  const initRes = createMockRes();
+  await handler.handleRequest({ method: 'POST', url: '/auth/google/init', headers: {} }, initRes);
+  assert.equal(initRes.statusCode, 200);
+  const initData = JSON.parse(initRes.body);
+  assert.equal(initData.ok, true);
+  assert.ok(initData.state && initData.pollToken && initData.authUrl.includes('/auth/google/start'));
+
+  // 2. Start redirects to Google Accounts
+  const startRes = createMockRes();
+  await handler.handleRequest(
+    { method: 'GET', url: `/auth/google/start?state=${initData.state}`, headers: {} },
+    startRes
+  );
+  assert.equal(startRes.statusCode, 302);
+  assert.ok(startRes.headers.Location.startsWith('https://accounts.google.com/o/oauth2/v2/auth'));
+
+  // 3. Poll rejects wrong pollToken
+  const badPollRes = createMockRes();
+  await handler.handleRequest(
+    { method: 'GET', url: `/auth/google/poll?state=${initData.state}`, headers: { 'x-poll-token': 'wrong' } },
+    badPollRes
+  );
+  assert.equal(badPollRes.statusCode, 403);
+
+  // 4. Callback exchanges code + Firebase signInWithIdp
+  const cbRes = createMockRes();
+  await handler.handleRequest(
+    { method: 'GET', url: `/auth/google/callback?code=auth-code-123&state=${initData.state}`, headers: {} },
+    cbRes
+  );
+  assert.equal(cbRes.statusCode, 200);
+  assert.ok(cbRes.body.includes('jogador@gmail.com'));
+
+  // 5. Valid poll returns Firebase session once, then deletes it
+  const pollRes = createMockRes();
+  await handler.handleRequest(
+    {
+      method: 'GET',
+      url: `/auth/google/poll?state=${initData.state}`,
+      headers: { 'x-poll-token': initData.pollToken },
+    },
+    pollRes
+  );
+  assert.equal(pollRes.statusCode, 200);
+  const pollData = JSON.parse(pollRes.body);
+  assert.equal(pollData.status, 'completed');
+  assert.equal(pollData.email, 'jogador@gmail.com');
+  assert.equal(pollData.idToken, 'mock-firebase-id-token');
+
+  // 6. Second poll returns 404 expired (one-time consumption)
+  const secondPollRes = createMockRes();
+  await handler.handleRequest(
+    {
+      method: 'GET',
+      url: `/auth/google/poll?state=${initData.state}`,
+      headers: { 'x-poll-token': initData.pollToken },
+    },
+    secondPollRes
+  );
+  assert.equal(secondPollRes.statusCode, 404);
+});
 
 function signMockFirebaseJwt(payload, privateKeyPem, kid = 'test-kid-1') {
   const b64url = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
