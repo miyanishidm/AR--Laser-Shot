@@ -24,6 +24,34 @@ function createMockRes() {
   return res;
 }
 
+test('Target resolution strictly rejects unmatched colors and blocks friendly fire on allies', () => {
+  const manager = new GameRoomManager();
+  const room = {
+    mode: 'teams',
+    players: new Map([
+      ['p1', { id: 'p1', team: 'alpha', shirtColor: 'blue', alive: true }],
+      ['p2', { id: 'p2', team: 'alpha', shirtColor: 'green', alive: true }], // Ally
+      ['p3', { id: 'p3', team: 'bravo', shirtColor: 'red', alive: true }], // Enemy
+    ]),
+  };
+  const shooter = room.players.get('p1');
+
+  // Aiming at ally by color -> must NOT hit enemy!
+  assert.equal(manager._resolveTarget(room, shooter, { targetShirtColor: 'green' }), null);
+
+  // Aiming at ally by ID -> must NOT hit!
+  assert.equal(manager._resolveTarget(room, shooter, { targetPlayerId: 'p2' }), null);
+
+  // Aiming at random unmatched wall color -> must NOT auto-hit enemy!
+  assert.equal(manager._resolveTarget(room, shooter, { targetShirtColor: 'yellow' }), null);
+
+  // Aiming at enemy shirt color -> hits enemy!
+  assert.equal(manager._resolveTarget(room, shooter, { targetShirtColor: 'red' })?.id, 'p3');
+
+  // Aiming at enemy by ID -> hits enemy!
+  assert.equal(manager._resolveTarget(room, shooter, { targetPlayerId: 'p3' })?.id, 'p3');
+});
+
 test('Google OAuth handler completes init -> start -> callback -> one-time poll securely', async () => {
   const mockFetch = async (url) => {
     if (String(url).includes('oauth2.googleapis.com/token')) {

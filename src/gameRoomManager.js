@@ -493,17 +493,21 @@ export class GameRoomManager {
   }
 
   /**
-   * Resolves which opponent was hit by the AR camera crosshair:
-   * 1. Explicit targetPlayerId (e.g., future UWB/marker/anchor)
-   * 2. Only 1 valid alive opponent in the room (instant 1v1 laser tag!)
-   * 3. Matching shirtColor detected on the target's torso in the camera frame
+   * Strictly resolves which opponent was hit by the AR camera crosshair:
+   * 1. Explicit targetPlayerId (must be an alive opponent; never hits self or teammates)
+   * 2. Exact shirtColor match against an alive opponent (never auto-locks onto a random opponent
+   *    when the camera sees an empty wall, unmatched color, or a teammate!)
    */
   _resolveTarget(room, shooter, msg) {
     const aliveOpponents = [];
+    const aliveAllies = [];
     for (const p of room.players.values()) {
       if (p.id === shooter.id) continue;
       if (!p.alive) continue;
-      if (room.mode === 'teams' && p.team === shooter.team) continue;
+      if (room.mode === 'teams' && p.team === shooter.team) {
+        aliveAllies.push(p);
+        continue;
+      }
       aliveOpponents.push(p);
     }
 
@@ -511,23 +515,22 @@ export class GameRoomManager {
 
     if (msg.targetPlayerId) {
       const exact = aliveOpponents.find((p) => p.id === msg.targetPlayerId);
-      if (exact) return exact;
-    }
-
-    if (aliveOpponents.length === 1) {
-      return aliveOpponents[0];
+      return exact || null;
     }
 
     if (msg.targetShirtColor) {
-      const color = String(msg.targetShirtColor).toLowerCase();
-      const matchingColor = aliveOpponents.filter((p) => p.shirtColor === color);
-      if (matchingColor.length >= 1) {
-        return matchingColor[0];
+      const color = String(msg.targetShirtColor).toLowerCase().trim();
+      const matchingOpponents = aliveOpponents.filter((p) => p.shirtColor === color);
+      if (matchingOpponents.length >= 1) {
+        return matchingOpponents[0];
+      }
+      // Detected shirt belongs to an ally or nobody in the room -> strict miss (no auto-lock)
+      if (aliveAllies.some((p) => p.shirtColor === color)) {
+        return null;
       }
     }
 
-    // Fallback when multiple opponents exist and lighting prevented exact color match
-    return aliveOpponents[0];
+    return null;
   }
 
   _usePowerup(client, msg) {
