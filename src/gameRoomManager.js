@@ -607,22 +607,15 @@ export class GameRoomManager {
       const exact = aliveOpponents.find((p) => p.id === msg.targetPlayerId);
       if (!exact) return null;
 
-      // If both phones have fresh, accurate GPS and are well separated, sanity-check aim direction
+      // Range check only (avoid rejecting close-range/indoor shots due to compass/GPS drift)
       if (this._hasReliableGps(shooter) && this._hasReliableGps(exact)) {
         const dist = haversineMeters(shooter.lat, shooter.lon, exact.lat, exact.lon);
-        const combinedAcc = (shooter.accuracy || 5) + (exact.accuracy || 5);
         if (dist > this.constants.MAX_GPS_ENGAGEMENT_METERS) return null;
-        if (dist > combinedAcc * 1.5) {
-          const bearing = bearingDegrees(shooter.lat, shooter.lon, exact.lat, exact.lon);
-          const angleDiff = Math.abs(shortestAngleDiffDeg(shooter.headingDeg, bearing));
-          const maxAngle = Math.min(55, this.constants.BASE_AIM_CONE_DEG + toDeg(Math.atan2(combinedAcc, dist)));
-          if (angleDiff > maxAngle) return null;
-        }
       }
       return exact;
     }
 
-    // 2. Spatial GPS + Compass resolution (works when no explicit ID was sent)
+    // 2. Spatial GPS + Compass resolution (only when phones are separated beyond overlapping GPS error)
     if (this._hasReliableGps(shooter)) {
       const spatialMatch = this._findBestSpatialTargetInCone(shooter, aliveOpponents, aliveAllies);
       if (spatialMatch) {
@@ -630,7 +623,7 @@ export class GameRoomManager {
       }
     }
 
-    // 3. Fallback: exact shirt color match when GPS is unavailable (e.g. indoors / Editor)
+    // 3. Exact shirt color match (blocks allies, matches enemies)
     if (msg.targetShirtColor) {
       const color = String(msg.targetShirtColor).toLowerCase().trim();
       const matchingOpponents = aliveOpponents.filter((p) => p.shirtColor === color);
@@ -640,6 +633,11 @@ export class GameRoomManager {
       if (aliveAllies.some((p) => p.shirtColor === color)) {
         return null;
       }
+    }
+
+    // 4. In 1v1 with zero allies (no friendly-fire ambiguity) when camera confirmed a real human
+    if (aliveAllies.length === 0 && aliveOpponents.length === 1 && msg.hitDetected === true) {
+      return aliveOpponents[0];
     }
 
     return null;
@@ -667,12 +665,12 @@ export class GameRoomManager {
       if (dist > this.constants.MAX_GPS_ENGAGEMENT_METERS) continue;
 
       const combinedAcc = (shooter.accuracy || 5) + (target.accuracy || 5);
+      // Skip strict angular filtering when phones are closer than their overlapping GPS error circles
+      if (dist <= combinedAcc * 0.9) continue;
+
       const bearing = bearingDegrees(shooter.lat, shooter.lon, target.lat, target.lon);
       const angleDiff = Math.abs(shortestAngleDiffDeg(shooter.headingDeg, bearing));
-      const coneDeg =
-        dist < 2.5
-          ? 65
-          : Math.min(50, this.constants.BASE_AIM_CONE_DEG + toDeg(Math.atan2(combinedAcc, dist)));
+      const coneDeg = Math.min(65, this.constants.BASE_AIM_CONE_DEG + toDeg(Math.atan2(combinedAcc, dist)));
 
       if (angleDiff > coneDeg) continue;
 
