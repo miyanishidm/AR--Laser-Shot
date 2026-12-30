@@ -51,6 +51,19 @@ test('Strict AR marker target resolution hits only matching opponent marker and 
   // Aiming at enemy marker P3 -> exact hit!
   assert.equal(manager._resolveTarget(room, shooter, { hitDetected: true, targetMarkerId: 'P3' })?.id, 'p3');
 
+  // Aiming with YOLOv8n-pose shirt color -> hits enemy or blocks ally strictly
+  const shirtRoom = {
+    mode: 'teams',
+    players: new Map([
+      ['p1', { id: 'p1', team: 'alpha', shirtColor: 'blue', alive: true }],
+      ['p2', { id: 'p2', team: 'alpha', shirtColor: 'green', alive: true }],
+      ['p3', { id: 'p3', team: 'bravo', shirtColor: 'red', alive: true }],
+    ]),
+  };
+  assert.equal(manager._resolveTarget(shirtRoom, shirtRoom.players.get('p1'), { hitDetected: true, targetShirtColor: 'green' }), null);
+  assert.equal(manager._resolveTarget(shirtRoom, shirtRoom.players.get('p1'), { hitDetected: true, targetShirtColor: 'yellow' }), null);
+  assert.equal(manager._resolveTarget(shirtRoom, shirtRoom.players.get('p1'), { hitDetected: true, targetShirtColor: 'red' })?.id, 'p3');
+
   // Even in 1v1 with zero allies, firing without opponent marker MUST MISS!
   const oneVOne = {
     mode: 'ffa',

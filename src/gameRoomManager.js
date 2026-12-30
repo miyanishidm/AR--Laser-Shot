@@ -621,9 +621,10 @@ export class GameRoomManager {
 
   /**
    * Strictly resolves which opponent was hit by the AR camera crosshair:
-   * 1. Exact AR Marker ID (P1..P6) seen on the opponent's chest (never hits allies, self, or bystanders!)
-   * 2. Explicit targetPlayerId (must be an alive opponent; never hits self or teammates)
-   * Zero blind 1v1 auto-hit and zero random bystander hits!
+   * 1. Explicit targetPlayerId (verified against alive opponents; never hits allies or self)
+   * 2. Exact AR Marker ID (P1..P6) if provided
+   * 3. Exact shirtColor sampled inside YOLOv8n-pose torso box (blocks allies, ignores bystanders)
+   * Zero blind 1v1 auto-hit!
    */
   _resolveTarget(room, shooter, msg) {
     const aliveOpponents = [];
@@ -640,20 +641,23 @@ export class GameRoomManager {
 
     if (aliveOpponents.length === 0) return null;
 
-    // 1. Primary: exact AR marker ID (P1-P6) detected on the player's chest
+    if (msg.targetPlayerId) {
+      const exact = aliveOpponents.find((p) => p.id === msg.targetPlayerId);
+      return exact || null;
+    }
+
     const markerId = sanitizeMarkerId(msg.targetMarkerId);
     if (markerId) {
-      if (aliveAllies.some((p) => p.markerId === markerId)) {
-        return null; // Friendly fire blocked!
-      }
+      if (aliveAllies.some((p) => p.markerId === markerId)) return null;
       const byMarker = aliveOpponents.find((p) => p.markerId === markerId);
       return byMarker || null;
     }
 
-    // 2. Explicit targetPlayerId (must match an alive opponent, never an ally)
-    if (msg.targetPlayerId) {
-      const exact = aliveOpponents.find((p) => p.id === msg.targetPlayerId);
-      return exact || null;
+    if (msg.targetShirtColor) {
+      const color = String(msg.targetShirtColor).toLowerCase().trim();
+      const byShirt = aliveOpponents.find((p) => p.shirtColor === color);
+      if (byShirt) return byShirt;
+      if (aliveAllies.some((p) => p.shirtColor === color)) return null;
     }
 
     return null;
