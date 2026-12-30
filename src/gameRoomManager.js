@@ -55,7 +55,30 @@ export function shortestAngleDiffDeg(a, b) {
 }
 
 const VALID_SHIRT_COLORS = new Set(['red', 'blue', 'green', 'yellow', 'black', 'white']);
+const VALID_MARKERS = ['P1', 'P2', 'P3', 'P4', 'P5', 'P6'];
+const VALID_MARKER_SET = new Set(VALID_MARKERS);
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function sanitizeMarkerId(markerId) {
+  const m = String(markerId || '').trim().toUpperCase();
+  return VALID_MARKER_SET.has(m) ? m : '';
+}
+
+function pickAvailableMarker(room, requestedMarkerId, excludePlayerId = null) {
+  const used = new Set();
+  if (room && room.players) {
+    for (const p of room.players.values()) {
+      if (p.id === excludePlayerId) continue;
+      if (p.markerId) used.add(p.markerId);
+    }
+  }
+  const req = sanitizeMarkerId(requestedMarkerId);
+  if (req && !used.has(req)) return req;
+  for (const m of VALID_MARKERS) {
+    if (!used.has(m)) return m;
+  }
+  return req || 'P1';
+}
 
 function generateRoomCode(existingRooms) {
   for (let attempt = 0; attempt < 50; attempt++) {
@@ -244,6 +267,7 @@ export class GameRoomManager {
       name: sanitizeName(msg.playerName, 'Host'),
       team: mode === 'teams' ? 'alpha' : 'none',
       shirtColor: sanitizeColor(msg.shirtColor),
+      markerId: sanitizeMarkerId(msg.markerId) || 'P1',
       ready: true,
     });
 
@@ -312,10 +336,12 @@ export class GameRoomManager {
       }
     }
 
+    const assignedMarker = pickAvailableMarker(room, msg.markerId);
     const player = this._makePlayer(client.id, {
       name: sanitizeName(msg.playerName, `Player ${room.players.size + 1}`),
       team,
       shirtColor: sanitizeColor(msg.shirtColor),
+      markerId: assignedMarker,
       ready: false,
     });
 
@@ -333,6 +359,19 @@ export class GameRoomManager {
 
     if (typeof msg.ready === 'boolean') player.ready = msg.ready;
     if (msg.shirtColor) player.shirtColor = sanitizeColor(msg.shirtColor);
+    if (msg.markerId) {
+      const requested = sanitizeMarkerId(msg.markerId);
+      if (requested) {
+        const takenBy = Array.from(room.players.values()).find(
+          (p) => p.id !== client.id && p.markerId === requested
+        );
+        if (takenBy) {
+          this._sendError(client, 'MARKER_IN_USE', `Crachá ${requested} já está sendo usado por ${takenBy.name}.`);
+        } else {
+          player.markerId = requested;
+        }
+      }
+    }
     if (room.mode === 'teams' && (msg.team === 'alpha' || msg.team === 'bravo')) {
       player.team = msg.team;
     }
@@ -582,10 +621,9 @@ export class GameRoomManager {
 
   /**
    * Strictly resolves which opponent was hit by the AR camera crosshair:
-   * 1. Spatial phone position + compass aim cone (identifies who is in front of the shooter
-   *    even when players wear identical shirts, and blocks friendly fire if an ally is in front!)
+   * 1. Exact AR Marker ID (P1..P6) seen on the opponent's chest (never hits allies, self, or bystanders!)
    * 2. Explicit targetPlayerId (must be an alive opponent; never hits self or teammates)
-   * 3. Exact shirtColor match against an alive opponent (fallback when GPS is unavailable indoors)
+   * Zero blind 1v1 auto-hit and zero random bystander hits!
    */
   _resolveTarget(room, shooter, msg) {
     const aliveOpponents = [];
@@ -602,42 +640,20 @@ export class GameRoomManager {
 
     if (aliveOpponents.length === 0) return null;
 
-    // 1. Explicit targetPlayerId (verified against alive opponents, never allies)
+    // 1. Primary: exact AR marker ID (P1-P6) detected on the player's chest
+    const markerId = sanitizeMarkerId(msg.targetMarkerId);
+    if (markerId) {
+      if (aliveAllies.some((p) => p.markerId === markerId)) {
+        return null; // Friendly fire blocked!
+      }
+      const byMarker = aliveOpponents.find((p) => p.markerId === markerId);
+      return byMarker || null;
+    }
+
+    // 2. Explicit targetPlayerId (must match an alive opponent, never an ally)
     if (msg.targetPlayerId) {
       const exact = aliveOpponents.find((p) => p.id === msg.targetPlayerId);
-      if (!exact) return null;
-
-      // Range check only (avoid rejecting close-range/indoor shots due to compass/GPS drift)
-      if (this._hasReliableGps(shooter) && this._hasReliableGps(exact)) {
-        const dist = haversineMeters(shooter.lat, shooter.lon, exact.lat, exact.lon);
-        if (dist > this.constants.MAX_GPS_ENGAGEMENT_METERS) return null;
-      }
-      return exact;
-    }
-
-    // 2. Spatial GPS + Compass resolution (only when phones are separated beyond overlapping GPS error)
-    if (this._hasReliableGps(shooter)) {
-      const spatialMatch = this._findBestSpatialTargetInCone(shooter, aliveOpponents, aliveAllies);
-      if (spatialMatch) {
-        return spatialMatch.isAlly ? null : spatialMatch.player;
-      }
-    }
-
-    // 3. Exact shirt color match (blocks allies, matches enemies)
-    if (msg.targetShirtColor) {
-      const color = String(msg.targetShirtColor).toLowerCase().trim();
-      const matchingOpponents = aliveOpponents.filter((p) => p.shirtColor === color);
-      if (matchingOpponents.length >= 1) {
-        return matchingOpponents[0];
-      }
-      if (aliveAllies.some((p) => p.shirtColor === color)) {
-        return null;
-      }
-    }
-
-    // 4. In 1v1 with zero allies (no friendly-fire ambiguity) when camera confirmed a real human
-    if (aliveAllies.length === 0 && aliveOpponents.length === 1 && msg.hitDetected === true) {
-      return aliveOpponents[0];
+      return exact || null;
     }
 
     return null;
@@ -807,12 +823,13 @@ export class GameRoomManager {
     return code ? this.rooms.get(code) : null;
   }
 
-  _makePlayer(id, { name, team, shirtColor, ready }) {
+  _makePlayer(id, { name, team, shirtColor, markerId, ready }) {
     return {
       id,
       name,
       team,
       shirtColor,
+      markerId: sanitizeMarkerId(markerId) || 'P1',
       ready,
       hp: this.constants.MAX_HP,
       maxHp: this.constants.MAX_HP,
@@ -840,6 +857,7 @@ export class GameRoomManager {
       name: p.name,
       team: p.team,
       shirtColor: p.shirtColor,
+      markerId: p.markerId,
       ready: p.ready,
       hp: p.hp,
       maxHp: p.maxHp,

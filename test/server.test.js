@@ -24,59 +24,46 @@ function createMockRes() {
   return res;
 }
 
-test('Target resolution strictly rejects unmatched colors and blocks friendly fire on allies', () => {
+test('Strict AR marker target resolution hits only matching opponent marker and blocks allies/bystanders', () => {
   const manager = new GameRoomManager();
   const room = {
     mode: 'teams',
     players: new Map([
-      ['p1', { id: 'p1', team: 'alpha', shirtColor: 'blue', alive: true }],
-      ['p2', { id: 'p2', team: 'alpha', shirtColor: 'green', alive: true }], // Ally
-      ['p3', { id: 'p3', team: 'bravo', shirtColor: 'red', alive: true }], // Enemy
+      ['p1', { id: 'p1', team: 'alpha', markerId: 'P1', alive: true }],
+      ['p2', { id: 'p2', team: 'alpha', markerId: 'P2', alive: true }], // Ally
+      ['p3', { id: 'p3', team: 'bravo', markerId: 'P3', alive: true }], // Enemy
     ]),
   };
   const shooter = room.players.get('p1');
 
-  // Aiming at ally by color -> must NOT hit enemy!
-  assert.equal(manager._resolveTarget(room, shooter, { targetShirtColor: 'green' }), null);
+  // Aiming at ally marker P2 -> blocked!
+  assert.equal(manager._resolveTarget(room, shooter, { hitDetected: true, targetMarkerId: 'P2' }), null);
 
-  // Aiming at ally by ID -> must NOT hit!
-  assert.equal(manager._resolveTarget(room, shooter, { targetPlayerId: 'p2' }), null);
+  // Aiming at ally by ID -> blocked!
+  assert.equal(manager._resolveTarget(room, shooter, { hitDetected: true, targetPlayerId: 'p2' }), null);
 
-  // Aiming at random unmatched wall color -> must NOT auto-hit enemy!
-  assert.equal(manager._resolveTarget(room, shooter, { targetShirtColor: 'yellow' }), null);
+  // Aiming at unknown person / bystander (no marker) -> MUST MISS (never auto-hit enemy!)
+  assert.equal(manager._resolveTarget(room, shooter, { hitDetected: true }), null);
 
-  // Aiming at enemy shirt color -> hits enemy!
-  assert.equal(manager._resolveTarget(room, shooter, { targetShirtColor: 'red' })?.id, 'p3');
+  // Aiming at unused marker P6 -> MUST MISS!
+  assert.equal(manager._resolveTarget(room, shooter, { hitDetected: true, targetMarkerId: 'P6' }), null);
 
-  // Aiming at enemy by ID -> hits enemy!
-  assert.equal(manager._resolveTarget(room, shooter, { targetPlayerId: 'p3' })?.id, 'p3');
-});
+  // Aiming at enemy marker P3 -> exact hit!
+  assert.equal(manager._resolveTarget(room, shooter, { hitDetected: true, targetMarkerId: 'P3' })?.id, 'p3');
 
-test('GPS + Compass spatial resolution identifies opponent vs ally by phone position', () => {
-  const manager = new GameRoomManager();
-  // Shooter at (0, 0) looking North (0 deg):
-  // - Ally is ~15m East (90 deg)
-  // - Enemy is ~15m North (0 deg)
-  const room = {
-    mode: 'teams',
+  // Even in 1v1 with zero allies, firing without opponent marker MUST MISS!
+  const oneVOne = {
+    mode: 'ffa',
     players: new Map([
-      ['shooter', { id: 'shooter', team: 'alpha', shirtColor: 'black', alive: true, hasGps: true, lat: -23.5500, lon: -46.6330, accuracy: 3, headingDeg: 0 }],
-      ['ally', { id: 'ally', team: 'alpha', shirtColor: 'black', alive: true, hasGps: true, lat: -23.5500, lon: -46.63285, accuracy: 3, headingDeg: 180 }],
-      ['enemy', { id: 'enemy', team: 'bravo', shirtColor: 'black', alive: true, hasGps: true, lat: -23.54986, lon: -46.6330, accuracy: 3, headingDeg: 180 }],
+      ['p1', { id: 'p1', team: 'none', markerId: 'P1', alive: true }],
+      ['p3', { id: 'p3', team: 'none', markerId: 'P3', alive: true }],
     ]),
   };
-  const shooter = room.players.get('shooter');
-
-  // Looking North (0 deg) -> hits enemy even though everyone wears the same black shirt!
-  assert.equal(manager._resolveTarget(room, shooter, {})?.id, 'enemy');
-
-  // Turning East (90 deg) toward Ally -> blocked (returns null, never hits enemy!)
-  shooter.headingDeg = 90;
-  assert.equal(manager._resolveTarget(room, shooter, {}), null);
-
-  // Turning South (180 deg) toward empty space -> miss (returns null!)
-  shooter.headingDeg = 180;
-  assert.equal(manager._resolveTarget(room, shooter, {}), null);
+  assert.equal(manager._resolveTarget(oneVOne, oneVOne.players.get('p1'), { hitDetected: true }), null);
+  assert.equal(
+    manager._resolveTarget(oneVOne, oneVOne.players.get('p1'), { hitDetected: true, targetMarkerId: 'P3' })?.id,
+    'p3'
+  );
 });
 
 test('Google OAuth handler completes init -> start -> callback -> one-time poll securely', async () => {
@@ -351,8 +338,8 @@ test('Full PvP Laser Tag flow: lobby, join by code, shots, headshot elimination,
     const started = await p1.nextMessage((m) => m.type === 'match_started');
     assert.equal(started.durationSec, 60);
 
-    // 4. Player 1 fires body shot (10 dmg) -> Rival goes from 125 to 115 HP
-    p1.send({ type: 'fire_shot', hitDetected: true, targetShirtColor: 'black', isHeadshot: false });
+    // 4. Player 1 fires body shot at Rival's marker P2 (10 dmg) -> Rival goes from 125 to 115 HP
+    p1.send({ type: 'fire_shot', hitDetected: true, targetMarkerId: 'P2', isHeadshot: false });
     const shot1 = await p1.nextMessage((m) => m.type === 'shot_result');
     assert.equal(shot1.hit, true);
     assert.equal(shot1.targetId, w2.playerId);
@@ -360,15 +347,15 @@ test('Full PvP Laser Tag flow: lobby, join by code, shots, headshot elimination,
     assert.equal(shot1.targetHp, 115);
     assert.equal(shot1.eliminated, false);
 
-    // 5. Player 1 lands 2 headshots (65 dmg each) -> Eliminates Rival!
+    // 5. Player 1 lands 2 headshots at P2 (65 dmg each) -> Eliminates Rival!
     await new Promise((r) => setTimeout(r, 20));
-    p1.send({ type: 'fire_shot', hitDetected: true, targetShirtColor: 'black', isHeadshot: true });
+    p1.send({ type: 'fire_shot', hitDetected: true, targetMarkerId: 'P2', isHeadshot: true });
     const shot2 = await p1.nextMessage((m) => m.type === 'shot_result');
     assert.equal(shot2.damage, 65);
     assert.equal(shot2.targetHp, 50);
 
     await new Promise((r) => setTimeout(r, 20));
-    p1.send({ type: 'fire_shot', hitDetected: true, targetShirtColor: 'black', isHeadshot: true });
+    p1.send({ type: 'fire_shot', hitDetected: true, targetMarkerId: 'P2', isHeadshot: true });
     const shot3 = await p1.nextMessage((m) => m.type === 'shot_result');
     assert.equal(shot3.targetHp, 0);
     assert.equal(shot3.eliminated, true);
